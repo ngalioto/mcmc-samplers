@@ -81,6 +81,8 @@ class SampleVisualizer:
         Pass ``fig`` (a Figure or SubFigure) to draw into it instead of a new
         figure, e.g. to compare methods side by side with ``fig.subfigures``.
         """
+        if step < 1:
+            raise ValueError(f"step must be >= 1, got {step}")
         labels, titles, partition = self._get_defaults(labels, titles, partition)
         if fig is not None and len(partition) > 1:
             raise ValueError("fig can only be used with a single partition")
@@ -94,6 +96,7 @@ class SampleVisualizer:
             samples_per_chain = self.samples.unsqueeze(0)
             num_chains = 1
 
+        samples_np = samples_per_chain[:, ::step, :].detach().cpu().numpy()
         xx = range(0, N, step)
         for ii, idx in enumerate(partition):
             if fig is None:
@@ -103,7 +106,7 @@ class SampleVisualizer:
                 for c in range(num_chains):
                     axs[jj].plot(
                         xx,
-                        samples_per_chain[c, ::step, idx_jj],
+                        samples_np[c, :, idx_jj],
                         alpha=0.6 if num_chains > 1 else 1.0,
                     )
                 axs[jj].set_ylabel(labels[idx_jj])
@@ -130,11 +133,13 @@ class SampleVisualizer:
         Pass ``fig`` (a Figure or SubFigure) to draw into it instead of a new
         figure, e.g. to compare methods side by side with ``fig.subfigures``.
         """
+        if step < 1:
+            raise ValueError(f"step must be >= 1, got {step}")
         labels, titles, partition = self._get_defaults(labels, titles, partition)
         if fig is not None and len(partition) > 1:
             raise ValueError("fig can only be used with a single partition")
 
-        samples = self._flat
+        samples_np = self._flat[::step].detach().cpu().numpy()
         figs, axes_out = [], []
         for ii, idx in enumerate(partition):
             len_idx = len(idx)
@@ -147,7 +152,7 @@ class SampleVisualizer:
                         axs[row, col].axis("off")
                     elif row == col:
                         axs[row, col].hist(
-                            samples[::step, idx[row]], bins=bins, **hist_kwargs
+                            samples_np[:, idx[row]], bins=bins, **hist_kwargs
                         )
                         plt.setp(axs[row, col].get_yaxis(), visible=False)
                     else:
@@ -155,8 +160,8 @@ class SampleVisualizer:
                         if col > 0:
                             axs[row, col - 1].sharey(axs[row, col])
                         axs[row, col].hist2d(
-                            samples[::step, idx[col]].numpy(),
-                            samples[::step, idx[row]].numpy(),
+                            samples_np[:, idx[col]],
+                            samples_np[:, idx[row]],
                             bins=bins,
                             **hist_kwargs,
                         )
@@ -202,7 +207,8 @@ class SampleVisualizer:
             )
         else:
             acfs = autocorrelation(self.samples, max_lag=max_lag).unsqueeze(0)
-        lags = range(acfs.shape[1])
+        acfs_np = acfs.detach().cpu().numpy()
+        lags = range(acfs_np.shape[1])
 
         figs, axes_out = [], []
         for ii, idx in enumerate(partition):
@@ -212,12 +218,12 @@ class SampleVisualizer:
             fig = axs[0].figure
             for jj, idx_jj in enumerate(idx):
                 color = None  # one colour per call, shared by all its chains
-                for c in range(acfs.shape[0]):
+                for c in range(acfs_np.shape[0]):
                     (line,) = axs[jj].plot(
                         lags,
-                        acfs[c, :, idx_jj],
+                        acfs_np[c, :, idx_jj],
                         color=color,
-                        alpha=0.6 if acfs.shape[0] > 1 else 1.0,
+                        alpha=0.6 if acfs_np.shape[0] > 1 else 1.0,
                         label=label if c == 0 else None,
                     )
                     color = line.get_color()
@@ -239,7 +245,7 @@ class SampleVisualizer:
         if labels is None:
             labels = [f"theta[{ii}]" for ii in range(self.dim)]
 
-        flat = self._flat
+        flat = self._flat.to(torch.float64)
         mean = flat.mean(dim=0)
         std = flat.std(dim=0, unbiased=True)
 

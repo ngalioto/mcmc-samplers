@@ -10,8 +10,6 @@ assessing convergence of MCMC." Bayesian Analysis 16(2): 667-718.
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 
@@ -47,20 +45,19 @@ def autocorrelation(
         ``(max_lag + 1,)`` for univariate ``(N,)`` input.
     """
     samples = _as_chain_array(chain).to(torch.float64)
-    N, dim = samples.shape
+    N, _dim = samples.shape
+    if N < 1:
+        raise ValueError(f"chain must be non-empty, got length {N}")
     if max_lag is None:
         max_lag = N // 2
+    if max_lag < 0 or max_lag >= N:
+        raise ValueError(f"max_lag must satisfy 0 <= max_lag < {N}, got {max_lag}")
 
     centered = samples - samples.mean(dim=0, keepdim=True)
-    n_fft = 1
-    while n_fft < 2 * N:
-        n_fft <<= 1
-    padded = torch.zeros(n_fft, dim, device=samples.device, dtype=samples.dtype)
-    padded[:N] = centered
-    fft_vals = torch.fft.fft(padded, dim=0)
-    power = fft_vals * fft_vals.conj()
-    acf_full = torch.fft.ifft(power, dim=0).real
-    acf = acf_full[: max_lag + 1]
+    n_fft = 1 << (2 * N - 1).bit_length()
+    fft_vals = torch.fft.rfft(centered, n=n_fft, dim=0)
+    power = fft_vals.real.pow(2) + fft_vals.imag.pow(2)
+    acf = torch.fft.irfft(power, n=n_fft, dim=0)[: max_lag + 1]
     var = acf[0]
     var = torch.where(var > 0, var, torch.ones_like(var))
     acf = acf / var
@@ -79,6 +76,8 @@ def _as_chains_array(chains: torch.Tensor) -> torch.Tensor:
 def _ess(samples: torch.Tensor) -> torch.Tensor:
     """Multi-chain ESS of a float64 ``(M, N, dim)`` array (Vehtari et al. 2021)."""
     M, N, dim = samples.shape
+    if N < 2:
+        raise ValueError(f"effective_sample_size needs at least 2 draws, got {N}")
     chain_vars = samples.var(dim=1, unbiased=True)  # (M, dim)
     W = chain_vars.mean(dim=0)
     if M > 1:
@@ -87,30 +86,26 @@ def _ess(samples: torch.Tensor) -> torch.Tensor:
         B = torch.zeros(dim, device=samples.device, dtype=samples.dtype)
     var_plus = (N - 1) / N * W + B / N
 
-    # Biased autocovariance of each chain, averaged over chains: (N, dim)
-    acov = torch.stack(
-        [
-            autocorrelation(samples[m], max_lag=N - 1) * chain_vars[m] * (N - 1) / N
-            for m in range(M)
-        ]
-    ).mean(dim=0)
+    # Batched biased autocovariance across all M chains and dim coordinates: (N, dim)
+    centered = samples - samples.mean(dim=1, keepdim=True)
+    n_fft = 1 << (2 * N - 1).bit_length()
+    fft_vals = torch.fft.rfft(centered, n=n_fft, dim=1)
+    power = fft_vals.real.pow(2) + fft_vals.imag.pow(2)
+    acov = torch.fft.irfft(power, n=n_fft, dim=1)[:, :N, :].mean(dim=0) / N
 
-    ess = torch.zeros(dim, device=samples.device, dtype=samples.dtype)
-    for d in range(dim):
-        if var_plus[d] <= 0:
-            ess[d] = float(M * N)
-            continue
-        rho = 1.0 - (W[d] - acov[:, d]) / var_plus[d]
-        rho[0] = 1.0
-        # Geyer's initial monotone sequence over pairs of lags.
-        rho_pair = rho[: 2 * (N // 2)].reshape(-1, 2).sum(dim=1)
-        positive = torch.cumprod((rho_pair > 0).to(torch.int64), dim=0).bool()
-        rho_pair = rho_pair[positive]
-        for k in range(1, rho_pair.shape[0]):
-            rho_pair[k] = min(rho_pair[k], rho_pair[k - 1])
-        tau = max(-1.0 + 2.0 * rho_pair.sum().item(), 1.0)
-        ess[d] = M * N / tau
-    return ess
+    safe_var_plus = torch.where(var_plus > 0, var_plus, torch.ones_like(var_plus))
+    rho = 1.0 - (W - acov) / safe_var_plus
+    rho[0] = 1.0
+
+    # Geyer's initial monotone sequence over pairs of lags, vectorized over dim.
+    n_pairs = N // 2
+    rho_pair = rho[: 2 * n_pairs].reshape(n_pairs, 2, dim).sum(dim=1)
+    positive = (rho_pair <= 0).cumsum(dim=0) == 0
+    rho_mono = torch.cummin(rho_pair, dim=0).values
+    rho_sum = torch.where(positive, rho_mono, torch.zeros_like(rho_mono)).sum(dim=0)
+    tau = (-1.0 + 2.0 * rho_sum).clamp(min=1.0)
+    valid = torch.isfinite(var_plus) & (var_plus > 0)
+    return torch.where(valid, (M * N) / tau, torch.full_like(tau, float("nan")))
 
 
 def effective_sample_size(chain: torch.Tensor) -> torch.Tensor:
@@ -191,22 +186,33 @@ def gelman_rubin(chains: torch.Tensor) -> torch.Tensor:
     samples = _check_chains(chains)
     if samples.shape[0] < 2:
         raise ValueError("Gelman-Rubin requires at least 2 chains.")
+    if samples.shape[1] < 2:
+        raise ValueError("Gelman-Rubin requires at least 2 draws per chain.")
     return _squeeze_univariate(_basic_rhat(samples), chains)
 
 
 def _average_ranks(x: torch.Tensor) -> torch.Tensor:
-    """1-based ranks of each column of ``x``, averaging over ties.
+    """1-based ranks of each column of ``x``, averaging over ties (vectorized).
 
-    Ties are common in MCMC output, since a rejected step repeats a draw.
+    Transposes to ``(dim, S)`` so sort, cummax, and scatter run along the
+    contiguous last dimension on both CPU and GPU.
     """
-    ranks = torch.empty_like(x)
-    for d in range(x.shape[1]):
-        values, order = torch.sort(x[:, d])
-        _, counts = torch.unique_consecutive(values, return_counts=True)
-        ends = torch.cumsum(counts, dim=0).to(x.dtype)
-        avg = ends - (counts.to(x.dtype) - 1) / 2
-        ranks[order, d] = torch.repeat_interleave(avg, counts)
-    return ranks
+    S, dim = x.shape
+    xt = x.T.contiguous()
+    values, order = torch.sort(xt, dim=-1)
+    idx = torch.arange(1, S + 1, device=x.device, dtype=torch.int64).unsqueeze(0)
+    is_start = torch.ones((dim, S), device=x.device, dtype=torch.bool)
+    is_end = torch.ones((dim, S), device=x.device, dtype=torch.bool)
+    if S > 1:
+        diff = values[:, 1:] != values[:, :-1]
+        is_start[:, 1:] = diff
+        is_end[:, :-1] = diff
+    first_rank = torch.where(is_start, idx, 0).cummax(dim=-1).values
+    last_rank = (S + 1) - torch.where(is_end.flip(-1), idx, 0).cummax(dim=-1).values.flip(-1)
+    avg_rank = 0.5 * (first_rank.to(x.dtype) + last_rank.to(x.dtype))
+    ranks_t = torch.empty_like(xt)
+    ranks_t.scatter_(-1, order, avg_rank)
+    return ranks_t.T
 
 
 def _rank_normalize(samples: torch.Tensor) -> torch.Tensor:
@@ -251,6 +257,8 @@ def rhat(chains: torch.Tensor) -> torch.Tensor:
         torch.full_like(bulk, float("inf")),
         torch.maximum(bulk, tail),
     )
+    has_nan = torch.isnan(samples).any(dim=(0, 1))
+    combined = torch.where(has_nan, torch.full_like(combined, float("nan")), combined)
     return _squeeze_univariate(combined, chains)
 
 
@@ -275,9 +283,10 @@ def summarize(
 
     if chain is not None:
         arr = _as_chain_array(chain)
+        arr64 = arr.to(torch.float64)
         return {
-            "mean": arr.mean(dim=0),
-            "std": arr.std(dim=0, unbiased=True),
+            "mean": arr64.mean(dim=0).to(chain.dtype),
+            "std": arr64.std(dim=0, unbiased=True).to(chain.dtype),
             "ess": effective_sample_size(arr),
         }
     multi = chains.to(torch.float64)
