@@ -22,11 +22,15 @@ from ..proposals.gaussian_random_walk import _cholesky_with_jitter
 from ..proposals.hamiltonian import HamiltonianDynamics
 from ..samples.hamiltonian import HamiltonianSample
 from ..samples.sample import Sample
+from .._device import move_tensor, parse_to_args
 from ..utils.autograd import log_prob_and_grad
 from .sampler import Sampler
 
 _LOG_08 = math.log(0.8)
 _LOG_02 = math.log(0.2)
+_LOG_EPS_MIN = -30.0
+_LOG_EPS_MAX = 20.0
+_RAND_CHUNK = 128
 
 
 class _SubTree:
@@ -148,6 +152,19 @@ class NUTS(Sampler):
             raise ValueError(
                 f"adapt_mass must be one of 'auto', 'none', 'diag', 'full', got {adapt_mass!r}"
             )
+        if max_depth < 1:
+            raise ValueError(f"max_depth must be >= 1, got {max_depth}")
+        if not math.isfinite(target_accept) or not (0.0 < target_accept < 1.0):
+            raise ValueError(
+                f"target_accept must lie in (0, 1), got {target_accept}"
+            )
+        if not math.isfinite(max_energy_change) or max_energy_change <= 0.0:
+            raise ValueError(
+                f"max_energy_change must be finite and positive, got {max_energy_change}"
+            )
+        if warmup < 0:
+            raise ValueError(f"warmup must be >= 0, got {warmup}")
+
         point = x0.point if isinstance(x0, Sample) else x0
         if point.ndim != 1:
             point = point.reshape(-1)
@@ -167,7 +184,7 @@ class NUTS(Sampler):
             x0=x0,
             proposals=[dynamics],
             acceptance_kernels=[
-                lambda y: torch.zeros((), dtype=point.dtype, device=point.device)
+                lambda y: torch.zeros((), dtype=self.dtype, device=self.device)
             ],
             generator=generator,
             noisy=False,
@@ -188,6 +205,33 @@ class NUTS(Sampler):
         else:
             self._mass_mode = self.adapt_mass
 
+        self._configure_mass_schedule()
+
+        self._mass_win_idx = 0
+        self._welford_n = 0
+        self._welford_mean = torch.zeros(dim, device=point.device, dtype=point.dtype)
+        if self._mass_mode == "full":
+            self._welford_m2 = torch.zeros(
+                dim, dim, device=point.device, dtype=point.dtype
+            )
+        else:
+            self._welford_m2 = torch.zeros(dim, device=point.device, dtype=point.dtype)
+
+        self._gamma = 0.05
+        self._t0 = 10.0
+        self._kappa = 0.75
+        self._mu = log(10.0 * step_size)
+        self._H_bar = 0.0
+        self._log_eps_bar = log(step_size)
+        self._adapt_step = 0
+        self._warmup_step = 0
+        self._rand_buf: list[float] = []
+        self._rand_pos: int = 0
+        self.last_tree_depth = 0
+        self.last_alpha = 1.0
+        self.last_diverged = False
+
+    def _configure_mass_schedule(self) -> None:
         self._mass_init_buf = min(50, max(5, int(0.08 * self.warmup)))
         term_buf = min(75, max(5, int(0.10 * self.warmup)))
         self._mass_adapt_end = self.warmup - term_buf
@@ -211,28 +255,6 @@ class NUTS(Sampler):
         else:
             self._mass_mode = "none"
             self._mass_window_ends = ()
-
-        self._mass_win_idx = 0
-        self._welford_n = 0
-        self._welford_mean = torch.zeros(dim, device=point.device, dtype=point.dtype)
-        if self._mass_mode == "full":
-            self._welford_m2 = torch.zeros(
-                dim, dim, device=point.device, dtype=point.dtype
-            )
-        else:
-            self._welford_m2 = torch.zeros(dim, device=point.device, dtype=point.dtype)
-
-        self._gamma = 0.05
-        self._t0 = 10.0
-        self._kappa = 0.75
-        self._mu = log(10.0 * step_size)
-        self._H_bar = 0.0
-        self._log_eps_bar = log(step_size)
-        self._adapt_step = 0
-        self._warmup_step = 0
-        self.last_tree_depth = 0
-        self.last_alpha = 1.0
-        self.last_diverged = False
 
     @property
     def dynamics(self) -> HamiltonianDynamics:
@@ -269,12 +291,20 @@ class NUTS(Sampler):
         point = new.point
         if point.ndim != 1:
             point = point.reshape(-1)
+        if point.requires_grad:
+            point = point.detach()
+        if point is not new.point:
             new.point = point
 
         if new.log_prob is None or new.grad is None:
             log_prob, grad = log_prob_and_grad(self.target, point)
             new.log_prob = log_prob
             new.grad = grad
+        else:
+            if new.log_prob.requires_grad:
+                new.log_prob = new.log_prob.detach()
+            if new.grad.requires_grad:
+                new.grad = new.grad.detach()
         self._x = new
 
     def _sample_momentum(self) -> torch.Tensor:
@@ -284,14 +314,26 @@ class NUTS(Sampler):
         return -q_log_prob + self.dynamics.kinetic_energy(p)
 
     def _uniform_float(self) -> float:
-        return float(
-            torch.rand(
-                (),
+        if self.generator.device.type == "cpu":
+            return float(
+                torch.rand(
+                    (),
+                    generator=self.generator,
+                    device=self.generator.device,
+                    dtype=self._x.point.dtype,
+                ).item()
+            )
+        if self._rand_pos >= len(self._rand_buf):
+            self._rand_buf = torch.rand(
+                _RAND_CHUNK,
                 generator=self.generator,
-                device=self._x.point.device,
+                device=self.generator.device,
                 dtype=self._x.point.dtype,
-            ).item()
-        )
+            ).tolist()
+            self._rand_pos = 0
+        val = self._rand_buf[self._rand_pos]
+        self._rand_pos += 1
+        return val
 
     def _leaf(
         self,
@@ -303,11 +345,11 @@ class NUTS(Sampler):
     ) -> _SubTree:
         """Single leapfrog step in direction ``+1`` or ``-1``; one tree leaf."""
         step = direction * self.step_size
-        q_new, p_new, log_prob_new, grad_new = self.dynamics.leapfrog(
-            q, p, grad, step_size=step, num_steps=1
+        q_new, p_new, log_prob_new, grad_new = self.dynamics._leapfrog_single_step(
+            q, p, grad, step_size=step
         )
         h_new_val = float(self._hamiltonian(log_prob_new, p_new).item())
-        if not math.isfinite(h_new_val):
+        if not math.isfinite(h_new_val) or not math.isfinite(h0_val):
             log_weight = -float("inf")
             diverged = True
             accept_prob = 0.0
@@ -339,12 +381,20 @@ class NUTS(Sampler):
         q_plus: torch.Tensor,
         p_plus: torch.Tensor,
     ) -> bool:
+        """Euclidean-metric generalized U-turn check in whitened coordinates.
+
+        With whitening ``q_tilde = M^{1/2} q`` and ``p_tilde = M^{-1/2} p``,
+        the inner product ``(q_tilde^+ - q_tilde^-)^T p_tilde`` simplifies
+        identically to ``(q^+ - q^-)^T p`` — exact under any mass matrix ``M``
+        and avoiding two ``M^{-1}`` products per check.
+        """
         delta = q_plus - q_minus
-        v_minus = self.dynamics._momentum_to_velocity(p_minus)
-        if float((delta @ v_minus).item()) < 0.0:
-            return True
-        v_plus = self.dynamics._momentum_to_velocity(p_plus)
-        return float((delta @ v_plus).item()) < 0.0
+        if delta.device.type == "cpu":
+            if float(torch.dot(delta, p_minus).item()) < 0.0:
+                return True
+            return float(torch.dot(delta, p_plus).item()) < 0.0
+        dots = torch.stack((p_minus, p_plus)) @ delta
+        return bool((dots < 0.0).any().item())
 
     def _build_tree(
         self,
@@ -399,9 +449,8 @@ class NUTS(Sampler):
             q_minus, p_minus, grad_minus = left.q_minus, left.p_minus, left.grad_minus
             q_plus, p_plus, grad_plus = right.q_plus, right.p_plus, right.grad_plus
 
-        u_turn = (
-            right.u_turn
-            or self._u_turn(q_minus, p_minus, q_plus, p_plus)
+        u_turn = right.u_turn or (
+            not right.diverged and self._u_turn(q_minus, p_minus, q_plus, p_plus)
         )
 
         return _SubTree(
@@ -427,10 +476,16 @@ class NUTS(Sampler):
         grad = self._x.grad
         p = self._sample_momentum()
         h0_val = float(self._hamiltonian(log_p, p).item())
-        eps = min(max(float(self.dynamics.step_size), 1e-4), 1.0)
+        cur_eps = float(self.dynamics.step_size)
+        if not math.isfinite(cur_eps) or cur_eps <= 0.0:
+            cur_eps = 0.25
+        eps = min(max(cur_eps, 1e-4), 1.0)
+        if not math.isfinite(h0_val):
+            self.dynamics.step_size = eps
+            return
         for _ in range(6):
-            q1, p1, lp1, g1 = self.dynamics.leapfrog(
-                q, p, grad, step_size=eps, num_steps=1
+            q1, p1, lp1, g1 = self.dynamics._leapfrog_single_step(
+                q, p, grad, step_size=eps
             )
             h1_val = float(self._hamiltonian(lp1, p1).item())
             finite = math.isfinite(h1_val)
@@ -491,6 +546,8 @@ class NUTS(Sampler):
         return updated
 
     def _adapt_step_size(self, alpha: float) -> None:
+        if not math.isfinite(alpha):
+            alpha = 0.0
         self._adapt_step += 1
         m = float(self._adapt_step)
         weight = 1.0 / (m + self._t0)
@@ -498,8 +555,12 @@ class NUTS(Sampler):
             self.target_accept - alpha
         )
         log_eps = self._mu - math.sqrt(m) / self._gamma * self._H_bar
+        log_eps = min(max(log_eps, _LOG_EPS_MIN), _LOG_EPS_MAX)
         eta = m ** (-self._kappa)
-        self._log_eps_bar = eta * log_eps + (1.0 - eta) * self._log_eps_bar
+        self._log_eps_bar = min(
+            max(eta * log_eps + (1.0 - eta) * self._log_eps_bar, _LOG_EPS_MIN),
+            _LOG_EPS_MAX,
+        )
         self.dynamics.step_size = math.exp(log_eps)
 
     def _sample(self) -> int:
@@ -579,7 +640,7 @@ class NUTS(Sampler):
         alpha = (alpha_sum / n_alpha) if n_alpha > 0 else 0.0
         self.last_alpha = alpha
 
-        moved = not torch.equal(q_sample, q0)
+        moved = q_sample is not q0
         # ``q_sample``, ``log_p_sample`` and ``grad_sample`` are already
         # detached outputs of ``leapfrog`` (or the prior ``self._x`` if the
         # trajectory never moved off the origin), and nothing else holds a
@@ -605,6 +666,23 @@ class NUTS(Sampler):
 
         return 1 if moved else 0
 
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> NUTS:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        super().to(device=target_device, dtype=target_dtype)
+        self._welford_mean = move_tensor(
+            self._welford_mean, target_device, target_dtype
+        )
+        self._welford_m2 = move_tensor(self._welford_m2, target_device, target_dtype)
+        if target_device is not None:
+            self._rand_buf = []
+            self._rand_pos = 0
+        return self
+
     def state_dict(self) -> dict:
         state = super().state_dict()
         state.update(
@@ -622,9 +700,14 @@ class NUTS(Sampler):
                 "adapt_mass": self.adapt_mass,
                 "mass_mode": self._mass_mode,
                 "mass_win_idx": self._mass_win_idx,
+                "mass_init_buf": self._mass_init_buf,
+                "mass_adapt_end": self._mass_adapt_end,
+                "mass_window_ends": tuple(self._mass_window_ends),
                 "welford_n": self._welford_n,
                 "welford_mean": self._welford_mean.detach().clone(),
                 "welford_m2": self._welford_m2.detach().clone(),
+                "rand_buf": list(self._rand_buf),
+                "rand_pos": self._rand_pos,
             }
         )
         return state
@@ -644,8 +727,16 @@ class NUTS(Sampler):
         self.adapt_mass = str(state.get("adapt_mass", "none"))
         self._mass_mode = str(state.get("mass_mode", "none"))
         self._mass_win_idx = int(state.get("mass_win_idx", 0))
+        if "mass_window_ends" in state:
+            self._mass_init_buf = int(state["mass_init_buf"])
+            self._mass_adapt_end = int(state["mass_adapt_end"])
+            self._mass_window_ends = tuple(int(x) for x in state["mass_window_ends"])
+        else:
+            self._configure_mass_schedule()
         self._welford_n = int(state.get("welford_n", 0))
         if "welford_mean" in state:
             self._welford_mean = state["welford_mean"].clone()
         if "welford_m2" in state:
             self._welford_m2 = state["welford_m2"].clone()
+        self._rand_buf = list(state.get("rand_buf", []))
+        self._rand_pos = int(state.get("rand_pos", 0))

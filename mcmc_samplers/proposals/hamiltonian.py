@@ -8,13 +8,14 @@ sampled from a Gaussian whose covariance is the user-specified mass matrix.
 from __future__ import annotations
 
 from collections.abc import Callable
-from math import sqrt
+from math import isfinite
 from typing import Sequence
 
 import torch
 
 from ..samples.hamiltonian import HamiltonianSample
 from ..samples.sample import Sample
+from .._device import move_tensor, parse_to_args
 from ..utils.autograd import log_prob_and_grad
 from .gaussian_random_walk import _cholesky_with_jitter
 from .proposal import Proposal
@@ -54,8 +55,10 @@ class HamiltonianDynamics(Proposal):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ):
-        if step_size <= 0:
-            raise ValueError(f"step_size must be positive, got {step_size}")
+        if dim < 1:
+            raise ValueError(f"dim must be >= 1, got {dim}")
+        if not isfinite(step_size) or step_size <= 0:
+            raise ValueError(f"step_size must be finite and positive, got {step_size}")
         if num_steps < 1:
             raise ValueError(f"num_steps must be >= 1, got {num_steps}")
 
@@ -108,8 +111,8 @@ class HamiltonianDynamics(Proposal):
                     f"diagonal mass must have shape ({self.dim},), got "
                     f"{tuple(mass.shape)}"
                 )
-            if torch.any(mass <= 0):
-                raise ValueError("diagonal mass entries must be positive")
+            if not torch.isfinite(mass).all() or torch.any(mass <= 0):
+                raise ValueError("diagonal mass entries must be finite and positive")
             self._mass = mass.clone()
             self._mass_inv = 1.0 / mass
             self._sqrt_mass = mass.sqrt()
@@ -122,37 +125,102 @@ class HamiltonianDynamics(Proposal):
             self._mass = mass.clone()
             chol = _cholesky_with_jitter(mass)
             self._sqrt_mass = chol
-            identity = torch.eye(self.dim, device=self._device, dtype=self._dtype)
-            self._mass_inv = torch.cholesky_solve(identity, chol, upper=False)
+            self._mass_inv = torch.cholesky_inverse(chol, upper=False)
         else:
             raise ValueError("mass must be 1-D (diagonal) or 2-D (full).")
 
     def _sample_momentum(
-        self, generator: torch.Generator | None = None
+        self,
+        generator: torch.Generator | None = None,
+        batch_shape: tuple[int, ...] = (),
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
+        dev = self._device if device is None else device
+        dt = self._dtype if dtype is None else dtype
         eps = torch.randn(
-            self.dim, generator=generator, device=self._device, dtype=self._dtype
+            *batch_shape, self.dim, generator=generator, device=dev, dtype=dt
         )
         if self._mass is None:
             return eps
-        if self._sqrt_mass.ndim == 1:
-            return self._sqrt_mass * eps
-        return self._sqrt_mass @ eps
+        sqrt_mass = move_tensor(self._sqrt_mass, dev, dt)
+        if sqrt_mass.ndim == 1:
+            return sqrt_mass * eps
+        if eps.ndim == 1:
+            return sqrt_mass @ eps
+        return eps @ sqrt_mass.T
 
     def kinetic_energy(self, p: torch.Tensor) -> torch.Tensor:
         """Return ``0.5 * p^T M^{-1} p`` (the kinetic energy)."""
         if self._mass_inv is None:
-            return 0.5 * p.pow(2).sum()
-        if self._mass_inv.ndim == 1:
-            return 0.5 * (self._mass_inv * p * p).sum()
-        return 0.5 * (p @ self._mass_inv @ p)
+            if p.ndim == 1:
+                return 0.5 * torch.dot(p, p)
+            return 0.5 * (p * p).sum(dim=-1)
+        mass_inv = move_tensor(self._mass_inv, p.device, p.dtype)
+        if mass_inv.ndim == 1:
+            if p.ndim == 1:
+                return 0.5 * torch.dot(mass_inv * p, p)
+            return 0.5 * (mass_inv * p * p).sum(dim=-1)
+        if p.ndim == 1:
+            return 0.5 * torch.dot(p, mass_inv @ p)
+        return 0.5 * ((p @ mass_inv) * p).sum(dim=-1)
 
     def _momentum_to_velocity(self, p: torch.Tensor) -> torch.Tensor:
         if self._mass_inv is None:
             return p
-        if self._mass_inv.ndim == 1:
-            return self._mass_inv * p
-        return self._mass_inv @ p
+        mass_inv = move_tensor(self._mass_inv, p.device, p.dtype)
+        if mass_inv.ndim == 1:
+            return mass_inv * p
+        if p.ndim == 1:
+            return mass_inv @ p
+        return p @ mass_inv
+
+    def _leapfrog_single_step(
+        self,
+        q: torch.Tensor,
+        p: torch.Tensor,
+        grad: torch.Tensor,
+        step_size: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single leapfrog step optimized for NUTS leaves (0 syncs inside step)."""
+        h = float(step_size)
+        p_half = p + (0.5 * h) * grad
+        q_new = q + h * self._momentum_to_velocity(p_half)
+        log_prob, grad_new = log_prob_and_grad(self.target, q_new)
+        p_new = p_half + (0.5 * h) * grad_new
+        return q_new, p_new, log_prob, grad_new
+
+    def _leapfrog_batched(
+        self,
+        q: torch.Tensor,
+        p: torch.Tensor,
+        grad: torch.Tensor,
+        h: float,
+        L: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fully vectorized batched leapfrog with per-chain divergence masking (0 GPU syncs)."""
+        alive = (
+            torch.isfinite(q).all(dim=-1)
+            & torch.isfinite(p).all(dim=-1)
+            & torch.isfinite(grad).all(dim=-1)
+        )
+        neg_inf = torch.full((q.shape[0],), -float("inf"), dtype=q.dtype, device=q.device)
+        zeros_q = torch.zeros_like(q)
+
+        p = p + (0.5 * h) * torch.where(alive.unsqueeze(-1), grad, zeros_q)
+        log_prob = neg_inf
+        for ii in range(L):
+            q = q + h * self._momentum_to_velocity(p)
+            alive = alive & torch.isfinite(q).all(dim=-1)
+            q_safe = torch.where(alive.unsqueeze(-1), q, zeros_q)
+            lp_new, grad_new = log_prob_and_grad(self.target, q_safe)
+            alive = alive & torch.isfinite(lp_new) & torch.isfinite(grad_new).all(dim=-1)
+            log_prob = torch.where(alive, lp_new, neg_inf)
+            grad = torch.where(alive.unsqueeze(-1), grad_new, zeros_q)
+            if ii != L - 1:
+                p = p + h * grad
+        p = p + (0.5 * h) * grad
+        return q, p, log_prob, grad
 
     def leapfrog(
         self,
@@ -167,9 +235,9 @@ class HamiltonianDynamics(Proposal):
         Parameters
         ----------
         q : torch.Tensor
-            Initial position (1-D, will be detached internally).
+            Initial position (1-D or 2-D batched, will be detached internally).
         p : torch.Tensor
-            Initial momentum (1-D).
+            Initial momentum (same shape as ``q``).
         grad : torch.Tensor
             Gradient of ``target`` at ``q``.
         step_size : float, optional
@@ -185,23 +253,21 @@ class HamiltonianDynamics(Proposal):
         """
         h = self.step_size if step_size is None else float(step_size)
         L = self.num_steps if num_steps is None else int(num_steps)
+        if L < 1:
+            raise ValueError(f"num_steps must be >= 1, got {L}")
 
         q = q.detach()
         p = p.detach()
         grad = grad.detach()
-        if not torch.isfinite(grad.sum()).item():
-            return (
-                q,
-                p,
-                torch.tensor(-float("inf"), dtype=q.dtype, device=q.device),
-                torch.zeros_like(grad),
-            )
 
-        p = p + 0.5 * h * grad
-        log_prob = None
+        if q.ndim == 2:
+            return self._leapfrog_batched(q, p, grad, h, L)
+
+        p = p + (0.5 * h) * grad
+        q = q + h * self._momentum_to_velocity(p)
+        log_prob: torch.Tensor | None = None
         for ii in range(L):
-            q = q + h * self._momentum_to_velocity(p)
-            if not torch.isfinite(q.sum()).item():
+            if ii > 0 and not torch.isfinite(log_prob):
                 # Diverged: stop integrating; log_prob = -inf means rejection.
                 return (
                     q,
@@ -210,16 +276,11 @@ class HamiltonianDynamics(Proposal):
                     torch.zeros_like(grad),
                 )
             log_prob, grad = log_prob_and_grad(self.target, q)
-            if not torch.isfinite(log_prob + grad.sum()).item():
-                return (
-                    q,
-                    p,
-                    torch.tensor(-float("inf"), dtype=q.dtype, device=q.device),
-                    torch.zeros_like(grad),
-                )
             if ii != L - 1:
                 p = p + h * grad
-        p = p + 0.5 * h * grad
+                q = q + h * self._momentum_to_velocity(p)
+        p = p + (0.5 * h) * grad
+        log_prob = torch.where(torch.isfinite(log_prob), log_prob, -float("inf"))
 
         return q, p, log_prob, grad
 
@@ -247,7 +308,13 @@ class HamiltonianDynamics(Proposal):
             current.log_prob = log_prob
             current.grad = grad
 
-        p0 = self._sample_momentum(generator=generator)
+        batch_shape = (current.point.shape[0],) if current.point.ndim == 2 else ()
+        p0 = self._sample_momentum(
+            generator=generator,
+            batch_shape=batch_shape,
+            device=current.point.device,
+            dtype=current.point.dtype,
+        )
         current.p = p0
 
         q_new, p_new, log_prob_new, grad_new = self.leapfrog(
@@ -260,6 +327,22 @@ class HamiltonianDynamics(Proposal):
             grad=grad_new,
             p=p_new,
         )
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> HamiltonianDynamics:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        if target_device is not None:
+            self._device = target_device
+        if target_dtype is not None:
+            self._dtype = target_dtype
+        self._mass = move_tensor(self._mass, target_device, target_dtype)
+        self._mass_inv = move_tensor(self._mass_inv, target_device, target_dtype)
+        self._sqrt_mass = move_tensor(self._sqrt_mass, target_device, target_dtype)
+        return self
 
     def log_prob(self, y: Sequence[Sample]) -> torch.Tensor:
         """Log-density of the proposal kernel q(y[0] -> y[-1]).

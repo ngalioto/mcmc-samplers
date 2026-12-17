@@ -47,9 +47,16 @@ class HamiltonianMonteCarlo(DelayedRejection):
         generator: torch.Generator | None = None,
         noisy: bool = False,
         reeval: int = 200,
+        batched: bool = False,
     ):
         point = x0.point if isinstance(x0, Sample) else x0
-        if point.ndim != 1:
+        if batched:
+            if point.ndim != 2:
+                raise ValueError(
+                    "batched samplers need x of shape (num_chains, dim), got "
+                    f"{tuple(point.shape)}"
+                )
+        elif point.ndim != 1:
             point = point.reshape(-1)
         dim = int(point.shape[-1])
 
@@ -71,6 +78,7 @@ class HamiltonianMonteCarlo(DelayedRejection):
             generator=generator,
             noisy=noisy,
             reeval=reeval,
+            batched=batched,
         )
 
     @property
@@ -100,15 +108,21 @@ class HamiltonianMonteCarlo(DelayedRejection):
                 f"{type(value).__name__}"
             )
 
-        point = new.point
-        if point.ndim != 1:
-            point = point.reshape(-1)
+        point = self._as_point(new.point)
+        if point.requires_grad:
+            point = point.detach()
+        if point is not new.point:
             new.point = point
 
         if new.log_prob is None or new.grad is None:
             log_prob, grad = log_prob_and_grad(self.target, point)
             new.log_prob = log_prob
             new.grad = grad
+        else:
+            if new.log_prob.requires_grad:
+                new.log_prob = new.log_prob.detach()
+            if new.grad.requires_grad:
+                new.grad = new.grad.detach()
         self._x = new
 
     def _reeval_log_prob(self) -> None:
@@ -121,3 +135,9 @@ class HamiltonianMonteCarlo(DelayedRejection):
         log_prob, grad = log_prob_and_grad(self.target, self._x.point)
         self._x.log_prob = log_prob
         self._x.grad = grad
+
+    def _reeval_batched(self, stuck: torch.Tensor) -> None:
+        """Refresh both ``log_prob`` and ``grad`` for stuck batched chains."""
+        fresh_lp, fresh_grad = log_prob_and_grad(self.target, self._x.point)
+        self._x.log_prob = torch.where(stuck, fresh_lp, self._x.log_prob)
+        self._x.grad = torch.where(stuck[:, None], fresh_grad, self._x.grad)

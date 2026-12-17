@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from typing import Union
 
 import torch
 
 from ..samples.sample import Sample
+from .._device import move_generator, parse_to_args, same_device
 from .sampler import Sampler, _default_generator
 
 
@@ -56,26 +58,37 @@ class ParallelTempering(Sampler):
         generator: torch.Generator | None = None,
     ):
         betas = tuple(float(b) for b in betas)
-        if any(b <= 0 for b in betas):
-            raise ValueError("All betas must be strictly positive.")
-        if 1.0 not in betas:
+        if len(betas) == 0 or any((not math.isfinite(b)) or b <= 0 for b in betas):
+            raise ValueError("All betas must be finite and strictly positive.")
+        if betas.count(1.0) != 1:
             raise ValueError(
-                "betas must contain 1.0 (the cold chain). Got " f"{betas}."
+                f"betas must contain 1.0 (the cold chain) exactly once. Got {betas}."
             )
+        if swap_every < 1:
+            raise ValueError(f"swap_every must be >= 1, got {swap_every}")
 
         self.target = target
         self.betas = betas
         self.swap_every = int(swap_every)
         self._cold_idx = betas.index(1.0)
+        x0_point = x0.point if isinstance(x0, Sample) else x0
         if generator is None:
-            x0_point = x0.point if isinstance(x0, Sample) else x0
             generator = _default_generator(x0_point.device)
+        elif not same_device(generator.device, x0_point.device):
+            raise ValueError(
+                f"generator device ({generator.device}) must match x0 device "
+                f"({x0_point.device}); pass torch.Generator(device=x0.device) "
+                "or generator=None."
+            )
         self.generator = generator
 
         self.replicas: list[Sampler] = []
         for beta in self.betas:
             tempered = self._make_tempered_target(target, beta)
-            replica = sampler_factory(tempered, x0)
+            # Pass an independent point clone to each replica so they never
+            # share a mutable Sample object or reuse an untempered log_prob.
+            replica_x0 = x0_point.detach().clone()
+            replica = sampler_factory(tempered, replica_x0)
             self.replicas.append(replica)
 
         self.proposals: tuple = ()
@@ -174,7 +187,7 @@ class ParallelTempering(Sampler):
                 n - 1,
                 (1,),
                 generator=self.generator,
-                device=torch.device("cpu"),
+                device=self.generator.device,
             ).item()
         )
         j = i + 1
@@ -183,20 +196,23 @@ class ParallelTempering(Sampler):
         log_pi_i = self.replicas[i].x.log_prob.detach() / beta_i
         log_pi_j = self.replicas[j].x.log_prob.detach() / beta_j
 
-        log_alpha = (beta_j - beta_i) * (log_pi_i - log_pi_j)
-        if torch.isnan(log_alpha):
-            log_alpha = torch.tensor(
-                -float("inf"), device=log_alpha.device, dtype=log_alpha.dtype
-            )
-        log_alpha = torch.minimum(torch.zeros_like(log_alpha), log_alpha)
+        log_alpha_val = float(((beta_j - beta_i) * (log_pi_i - log_pi_j)).item())
+        if math.isnan(log_alpha_val):
+            log_alpha_val = -float("inf")
+        elif log_alpha_val > 0.0:
+            log_alpha_val = 0.0
 
-        u = torch.rand(
-            (),
-            generator=self.generator,
-            device=log_alpha.device,
-            dtype=log_alpha.dtype,
+        u = float(
+            torch.rand(
+                (),
+                generator=self.generator,
+                device=self.generator.device,
+                dtype=log_pi_i.dtype,
+            ).item()
         )
-        accepted = bool(torch.log(u).item() < float(log_alpha.item()))
+        accepted = (u == 0.0 and log_alpha_val > -float("inf")) or (
+            u > 0.0 and math.log(u) < log_alpha_val
+        )
 
         cold_changed = accepted and (i == self._cold_idx or j == self._cold_idx)
         if accepted:
@@ -223,6 +239,18 @@ class ParallelTempering(Sampler):
                 cold_accepted_swap = 1
 
         return 1 if (cold_accepted_own or cold_accepted_swap) else 0
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> ParallelTempering:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        for replica in self.replicas:
+            replica.to(device=target_device, dtype=target_dtype)
+        self.generator = move_generator(self.generator, target_device)
+        return self
 
     def state_dict(self) -> dict:
         return {
