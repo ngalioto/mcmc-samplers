@@ -45,8 +45,8 @@ if __name__ == "__main__":
     hmc = HamiltonianMonteCarlo(
         target=target.log_prob,
         x0=init_sample,
-        step_size=0.2,
-        num_steps=3,
+        step_size=0.15,
+        num_steps=10,
         generator=g2,
     )
 
