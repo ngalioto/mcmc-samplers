@@ -189,6 +189,13 @@ class HamiltonianDynamics(Proposal):
         q = q.detach().clone()
         p = p.detach().clone()
         grad = grad.detach().clone()
+        if not torch.isfinite(grad).all():
+            return (
+                q,
+                p,
+                torch.tensor(-float("inf"), dtype=q.dtype, device=q.device),
+                torch.zeros_like(grad),
+            )
 
         p = p + 0.5 * h * grad
         log_prob = None
@@ -196,8 +203,20 @@ class HamiltonianDynamics(Proposal):
             q = q + h * self._momentum_to_velocity(p)
             if not torch.isfinite(q).all():
                 # Diverged: stop integrating; log_prob = -inf means rejection.
-                return q, p, torch.tensor(-float("inf"), dtype=q.dtype, device=q.device), grad
+                return (
+                    q,
+                    p,
+                    torch.tensor(-float("inf"), dtype=q.dtype, device=q.device),
+                    torch.zeros_like(grad),
+                )
             log_prob, grad = log_prob_and_grad(self.target, q)
+            if not (torch.isfinite(log_prob) and torch.isfinite(grad).all()):
+                return (
+                    q,
+                    p,
+                    torch.tensor(-float("inf"), dtype=q.dtype, device=q.device),
+                    torch.zeros_like(grad),
+                )
             if ii != L - 1:
                 p = p + h * grad
         p = p + 0.5 * h * grad

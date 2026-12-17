@@ -55,7 +55,7 @@ def autocorrelation(
     n_fft = 1
     while n_fft < 2 * N:
         n_fft <<= 1
-    padded = torch.zeros(n_fft, dim, dtype=samples.dtype)
+    padded = torch.zeros(n_fft, dim, device=samples.device, dtype=samples.dtype)
     padded[:N] = centered
     fft_vals = torch.fft.fft(padded, dim=0)
     power = fft_vals * fft_vals.conj()
@@ -84,7 +84,7 @@ def _ess(samples: torch.Tensor) -> torch.Tensor:
     if M > 1:
         B = N * samples.mean(dim=1).var(dim=0, unbiased=True)
     else:
-        B = torch.zeros(dim, dtype=samples.dtype)
+        B = torch.zeros(dim, device=samples.device, dtype=samples.dtype)
     var_plus = (N - 1) / N * W + B / N
 
     # Biased autocovariance of each chain, averaged over chains: (N, dim)
@@ -95,7 +95,7 @@ def _ess(samples: torch.Tensor) -> torch.Tensor:
         ]
     ).mean(dim=0)
 
-    ess = torch.zeros(dim, dtype=samples.dtype)
+    ess = torch.zeros(dim, device=samples.device, dtype=samples.dtype)
     for d in range(dim):
         if var_plus[d] <= 0:
             ess[d] = float(M * N)
@@ -154,7 +154,13 @@ def _basic_rhat(samples: torch.Tensor) -> torch.Tensor:
     B = N * samples.mean(dim=1).var(dim=0, unbiased=True)
     var_hat = (N - 1) / N * W + B / N
     safe_W = torch.where(W > 0, W, torch.ones_like(W))
-    return torch.sqrt(var_hat / safe_W)
+    finite_rhat = torch.sqrt(var_hat / safe_W)
+    zero_var = torch.where(
+        B > 0,
+        torch.full_like(W, float("inf")),
+        torch.full_like(W, float("nan")),
+    )
+    return torch.where(W > 0, finite_rhat, zero_var)
 
 
 def _squeeze_univariate(out: torch.Tensor, chains: torch.Tensor) -> torch.Tensor:
@@ -240,7 +246,12 @@ def rhat(chains: torch.Tensor) -> torch.Tensor:
     bulk = _basic_rhat(_rank_normalize(split))
     median = split.reshape(-1, dim).median(dim=0).values
     tail = _basic_rhat(_rank_normalize((split - median).abs()))
-    return _squeeze_univariate(torch.maximum(bulk, tail), chains)
+    combined = torch.where(
+        torch.isinf(bulk) | torch.isinf(tail),
+        torch.full_like(bulk, float("inf")),
+        torch.maximum(bulk, tail),
+    )
+    return _squeeze_univariate(combined, chains)
 
 
 def summarize(

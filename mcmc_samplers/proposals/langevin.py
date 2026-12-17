@@ -87,7 +87,8 @@ class LangevinProposal(Proposal):
     def _drift(self, point: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
         if self._preconditioner is None:
             return point + 0.5 * (self.step_size ** 2) * grad
-        return point + 0.5 * (self.step_size ** 2) * (self._preconditioner @ grad)
+        pre = self._preconditioner.to(device=point.device, dtype=point.dtype)
+        return point + 0.5 * (self.step_size ** 2) * (pre @ grad)
 
     def _ensure_grad(self, sample: Sample) -> None:
         if sample.grad is None:
@@ -121,7 +122,10 @@ class LangevinProposal(Proposal):
         if self._sqrt_preconditioner is None:
             noise = eps
         else:
-            noise = self._sqrt_preconditioner @ eps
+            sqrt_pre = self._sqrt_preconditioner.to(
+                device=current.point.device, dtype=current.point.dtype
+            )
+            noise = sqrt_pre @ eps
         new_point = mean + self.step_size * noise
 
         # MALA always needs the gradient at ``new_point`` to evaluate the
@@ -148,8 +152,11 @@ class LangevinProposal(Proposal):
             z = delta / self.step_size
         else:
             scaled = delta.unsqueeze(-1) / self.step_size
+            sqrt_pre = self._sqrt_preconditioner.to(
+                device=delta.device, dtype=delta.dtype
+            )
             z = torch.linalg.solve_triangular(
-                self._sqrt_preconditioner, scaled, upper=False
+                sqrt_pre, scaled, upper=False
             ).squeeze(-1)
         return -0.5 * z.pow(2).sum()
 

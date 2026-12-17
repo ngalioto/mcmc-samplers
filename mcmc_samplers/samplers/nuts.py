@@ -235,10 +235,21 @@ class NUTS(Sampler):
             q, p, grad, step_size=step, num_steps=1
         )
         H_new = self._hamiltonian(log_prob_new, p_new)
-        log_weight = H0 - H_new
-        diverged = bool((H_new - H0).abs().item() > self.max_energy_change)
-
-        accept_prob = torch.exp(torch.clamp(log_weight, max=0.0))
+        finite_state = bool(
+            torch.isfinite(q_new).all().item()
+            and torch.isfinite(p_new).all().item()
+            and torch.isfinite(log_prob_new).item()
+            and torch.isfinite(grad_new).all().item()
+            and torch.isfinite(H_new).item()
+        )
+        if not finite_state:
+            log_weight = torch.tensor(-float("inf"), dtype=q.dtype, device=q.device)
+            diverged = True
+            accept_prob = torch.zeros((), dtype=q.dtype, device=q.device)
+        else:
+            log_weight = H0 - H_new
+            diverged = bool((H_new - H0).abs().item() > self.max_energy_change)
+            accept_prob = torch.exp(torch.clamp(log_weight, max=0.0))
         return _SubTree(
             q_minus=q_new,
             p_minus=p_new,
@@ -293,18 +304,22 @@ class NUTS(Sampler):
                 left.q_plus, left.p_plus, left.grad_plus, H0, direction, depth - 1
             )
 
-        combined_log_weight = _logsumexp(left.log_weight, right.log_weight)
-        if torch.isfinite(combined_log_weight):
-            log_prob_pick_right = right.log_weight - combined_log_weight
-            u = torch.rand(
-                (),
-                generator=self.generator,
-                device=combined_log_weight.device,
-                dtype=combined_log_weight.dtype,
-            )
-            pick_right = torch.log(u) < log_prob_pick_right
-        else:
+        if right.diverged or right.u_turn:
+            combined_log_weight = left.log_weight
             pick_right = False
+        else:
+            combined_log_weight = _logsumexp(left.log_weight, right.log_weight)
+            if torch.isfinite(combined_log_weight):
+                log_prob_pick_right = right.log_weight - combined_log_weight
+                u = torch.rand(
+                    (),
+                    generator=self.generator,
+                    device=combined_log_weight.device,
+                    dtype=combined_log_weight.dtype,
+                )
+                pick_right = torch.log(u) < log_prob_pick_right
+            else:
+                pick_right = False
 
         if pick_right:
             q_sample = right.q_sample

@@ -118,10 +118,11 @@ class GaussianRandomWalk(Proposal):
         single :class:`Sample` if ``N == 1`` and a list otherwise.
         """
         center = y[0].point
+        sqrt_cov = self.sqrt_cov.to(device=center.device, dtype=center.dtype)
         eps = torch.randn(
-            N, *center.shape, generator=generator, device=self.device, dtype=self.dtype
+            N, *center.shape, generator=generator, device=center.device, dtype=center.dtype
         )
-        sample_points = eps @ self.sqrt_cov.T + center
+        sample_points = eps @ sqrt_cov.T + center
         if N == 1:
             return Sample(sample_points.squeeze(0))
         return [Sample(sample_points[ii]) for ii in range(N)]
@@ -130,7 +131,8 @@ class GaussianRandomWalk(Proposal):
         """Un-normalized log-density of moving from ``y[0]`` to ``y[-1]``
         (one value per chain when batched)."""
         delta = (y[-1].point - y[0].point).unsqueeze(-1)
-        z = torch.linalg.solve_triangular(self.sqrt_cov, delta, upper=False)
+        sqrt_cov = self.sqrt_cov.to(device=delta.device, dtype=delta.dtype)
+        z = torch.linalg.solve_triangular(sqrt_cov, delta, upper=False)
         return -0.5 * z.pow(2).sum(dim=(-2, -1))
 
     def state_dict(self) -> dict:

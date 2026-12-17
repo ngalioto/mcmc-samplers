@@ -37,5 +37,7 @@ def log_prob_and_grad(
         log_prob = target(leaf)
         if log_prob.ndim > 0:
             log_prob = log_prob.squeeze()
+        if not torch.isfinite(log_prob) or not log_prob.requires_grad:
+            return log_prob.detach(), torch.zeros_like(point)
         (grad,) = torch.autograd.grad(log_prob, leaf, create_graph=False)
     return log_prob.detach(), grad.detach()
