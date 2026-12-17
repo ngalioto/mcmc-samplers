@@ -11,6 +11,7 @@ from tqdm import tqdm
 
 from ..proposals.proposal import Proposal
 from ..samples.sample import Sample
+from .._device import move_generator, parse_to_args, same_device
 
 
 AcceptanceKernel = Callable[[Sequence[Sample]], torch.Tensor]
@@ -82,13 +83,21 @@ class Sampler(ABC):
             raise ValueError(
                 "proposals and acceptance_kernels must have the same length"
             )
+        if noisy and reeval < 1:
+            raise ValueError(f"reeval must be >= 1 when noisy=True, got {reeval}")
 
         self.target = target
         self.proposals = tuple(proposals)
         self.acceptance_kernels = tuple(acceptance_kernels)
+        x0_point = x0.point if isinstance(x0, Sample) else x0
         if generator is None:
-            x0_point = x0.point if isinstance(x0, Sample) else x0
             generator = _default_generator(x0_point.device)
+        elif not same_device(generator.device, x0_point.device):
+            raise ValueError(
+                f"generator device ({generator.device}) must match x0 device "
+                f"({x0_point.device}); pass torch.Generator(device=x0.device) "
+                "or generator=None."
+            )
         self.generator = generator
         self.noisy = bool(noisy)
         self.reeval = int(reeval)
@@ -116,14 +125,23 @@ class Sampler(ABC):
     def x(self, value: Union[Sample, torch.Tensor]) -> None:
         if isinstance(value, Sample):
             point = self._as_point(value.point)
+            if point.requires_grad:
+                point = point.detach()
             self._x = value
             self._x.point = point
             if self._x.log_prob is None:
                 self._x.log_prob = self._eval_target(point)
+            else:
+                lp = self._x.log_prob.detach()
+                if self.batched:
+                    lp = lp.reshape(point.shape[0])
+                elif lp.ndim > 0:
+                    lp = lp.squeeze()
+                self._x.log_prob = lp
         elif isinstance(value, torch.Tensor):
-            point = self._as_point(value)
+            point = self._as_point(value).detach()
             log_prob = self._eval_target(point)
-            self._x = Sample(point=point.detach(), log_prob=log_prob)
+            self._x = Sample(point=point, log_prob=log_prob)
         else:
             raise TypeError(
                 f"x must be a Sample or torch.Tensor, got {type(value).__name__}"
@@ -154,7 +172,7 @@ class Sampler(ABC):
         return self._x.point.dtype
 
     def _log_rand(self) -> torch.Tensor:
-        shape = (self._x.point.shape[0],) if self.batched else (1,)
+        shape = (self._x.point.shape[0],) if self.batched else ()
         u = torch.rand(shape, generator=self.generator, device=self.device, dtype=self.dtype)
         return torch.log(u)
 
@@ -164,6 +182,11 @@ class Sampler(ABC):
         Subclasses override to also refresh cached gradients (e.g. HMC).
         """
         self._x.log_prob = self._eval_target(self._x.point)
+
+    def _reeval_batched(self, stuck: torch.Tensor) -> None:
+        """Refresh log-density (and gradient, if overridden) for stuck batched chains."""
+        fresh = self._eval_target(self._x.point)
+        self._x.log_prob = torch.where(stuck, fresh, self._x.log_prob)
 
     def _sample(self) -> int | torch.Tensor:
         """Advance the chain by one MCMC step. Returns 1 on accept, 0 on reject
@@ -185,20 +208,23 @@ class Sampler(ABC):
         """One step for every chain. A chain moves to the proposal of the first
         stage it accepts; later stages are ignored for that chain."""
         y: list[Sample] = [self._x]
-        point, log_prob = self._x.point, self._x.log_prob
+        point, log_prob, grad = self._x.point, self._x.log_prob, self._x.grad
         accepted = torch.zeros(point.shape[0], dtype=torch.bool, device=self.device)
-        for proposal, acceptance_kernel in zip(
-            self.proposals, self.acceptance_kernels
+        last_stage = len(self.proposals) - 1
+        for stage_idx, (proposal, acceptance_kernel) in enumerate(
+            zip(self.proposals, self.acceptance_kernels)
         ):
             y.append(proposal.propose(y, generator=self.generator))
             alpha = acceptance_kernel(y)
             take = ~accepted & (alpha > self._log_rand())
             point = torch.where(take[:, None], y[-1].point, point)
             log_prob = torch.where(take, y[-1].log_prob, log_prob)
+            if grad is not None and y[-1].grad is not None:
+                grad = torch.where(take[:, None], y[-1].grad, grad)
             accepted = accepted | take
-            if accepted.all():
+            if stage_idx < last_stage and accepted.all():
                 break
-        self._x = Sample(point=point, log_prob=log_prob)
+        self._x = self._x.__class__(point=point, log_prob=log_prob, grad=grad)
         return accepted
 
     def __call__(
@@ -248,29 +274,45 @@ class Sampler(ABC):
             else 0
         )
         kept = max((N - burn_in + thin - 1) // thin, 0)
-        samples = torch.zeros(kept, *self._x.point.shape, device=self.device, dtype=self.dtype)
-        log_probs = torch.zeros(kept, *self._x.log_prob.shape, device=self.device, dtype=self.dtype)
+        samples = torch.empty(kept, *self._x.point.shape, device=self.device, dtype=self.dtype)
+        log_probs = torch.empty(
+            kept, *self._x.log_prob.shape, device=self.device, dtype=self._x.log_prob.dtype
+        )
 
         iterator = range(N)
         if show_progress:
             iterator = tqdm(iterator, total=N)
 
+        prev_acc_total = self._step * self.acceptance_ratio
+        defer_acc = callback is None
+        batched_acc_sum = (
+            torch.zeros((), dtype=torch.int64, device=self.device)
+            if (self.batched and defer_acc)
+            else None
+        )
+        scalar_acc_sum = 0
+
         keep_idx = 0
         for ii in iterator:
             accepted = self._sample()
             self._step += 1
-            rate = accepted.float().mean().item() if self.batched else accepted
-            self.acceptance_ratio = (
-                (self._step - 1) * self.acceptance_ratio + rate
-            ) / self._step
+            if defer_acc:
+                if self.batched:
+                    batched_acc_sum += accepted.sum()
+                else:
+                    scalar_acc_sum += accepted
+            else:
+                rate = accepted.float().mean().item() if self.batched else accepted
+                self.acceptance_ratio = (
+                    (self._step - 1) * self.acceptance_ratio + rate
+                ) / self._step
 
             if self.noisy and self.batched:
                 # Per-chain streaks; refresh only the chains that are stuck.
                 rejection_streak = torch.where(accepted, 0, rejection_streak + 1)
                 stuck = rejection_streak >= self.reeval
                 if stuck.any():
-                    fresh = self._eval_target(self._x.point)
-                    self._x.log_prob = torch.where(stuck, fresh, self._x.log_prob)
+                    self._reeval_batched(stuck)
                     rejection_streak = torch.where(stuck, 0, rejection_streak)
             elif self.noisy:
                 rejection_streak = 0 if accepted else rejection_streak + 1
@@ -286,10 +328,31 @@ class Sampler(ABC):
                 log_probs[keep_idx] = self._x.log_prob.detach()
                 keep_idx += 1
 
+        if defer_acc and self._step > 0:
+            if self.batched:
+                run_acc = float(batched_acc_sum.item()) / float(self._x.point.shape[0])
+            else:
+                run_acc = float(scalar_acc_sum)
+            self.acceptance_ratio = (prev_acc_total + run_acc) / self._step
+
         samples, log_probs = samples[:keep_idx], log_probs[:keep_idx]
         if self.batched:  # chain-first, as run_chains and diagnostics expect
             return samples.transpose(0, 1), log_probs.transpose(0, 1)
         return samples, log_probs
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> Sampler:
+        """Move sampler state, proposals, and RNG to ``device`` and/or ``dtype``."""
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        self._x = self._x.to(device=target_device, dtype=target_dtype)
+        for proposal in self.proposals:
+            proposal.to(device=target_device, dtype=target_dtype)
+        self.generator = move_generator(self.generator, target_device)
+        return self
 
     def state_dict(self) -> dict:
         """Serializable snapshot of sampler state for resuming a chain."""

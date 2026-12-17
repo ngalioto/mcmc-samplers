@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from .._device import move_tensor, parse_to_args
+
 
 class Sample:
     """Data structure representing a single MCMC sample.
@@ -49,13 +51,27 @@ class Sample:
     def dtype(self) -> torch.dtype:
         return self.point.dtype
 
-    def clone(self) -> "Sample":
+    def clone(self) -> Sample:
         return Sample(
             point=self.point.detach().clone() if self.point is not None else None,
             log_prob=(
                 self.log_prob.detach().clone() if self.log_prob is not None else None
             ),
             grad=self.grad.detach().clone() if self.grad is not None else None,
+        )
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> Sample:
+        """Return a new :class:`Sample` with tensors moved to ``device``/``dtype``."""
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        return Sample(
+            point=move_tensor(self.point, target_device, target_dtype),
+            log_prob=move_tensor(self.log_prob, target_device, target_dtype),
+            grad=move_tensor(self.grad, target_device, target_dtype),
         )
 
     def __len__(self) -> int:

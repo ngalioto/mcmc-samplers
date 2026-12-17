@@ -46,6 +46,9 @@ def transformed_target(
         log_det = transform.log_abs_det_jacobian(z, x)
         if transform.domain.event_dim == 0:
             log_det = log_det.sum(-1)  # elementwise transform: sum over coordinates
-        return target(x) + log_det
+        lp = target(x)
+        # Guard against -inf + inf = NaN when target(x) is zero density (-inf)
+        # at extreme unconstrained values where log|det J| overflows to +inf.
+        return torch.where(torch.isneginf(lp), lp, lp + log_det)
 
     return log_density

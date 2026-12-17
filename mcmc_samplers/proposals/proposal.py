@@ -61,3 +61,12 @@ class Proposal(ABC):
     def load_state_dict(self, state: dict) -> None:
         """Restore mutable state from a snapshot produced by :meth:`state_dict`."""
         return None
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> Proposal:
+        """Move any internal proposal tensors to ``device`` and/or ``dtype``."""
+        return self
