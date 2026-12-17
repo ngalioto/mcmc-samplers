@@ -186,10 +186,10 @@ class HamiltonianDynamics(Proposal):
         h = self.step_size if step_size is None else float(step_size)
         L = self.num_steps if num_steps is None else int(num_steps)
 
-        q = q.detach().clone()
-        p = p.detach().clone()
-        grad = grad.detach().clone()
-        if not torch.isfinite(grad).all():
+        q = q.detach()
+        p = p.detach()
+        grad = grad.detach()
+        if not torch.isfinite(grad.sum()).item():
             return (
                 q,
                 p,
@@ -201,7 +201,7 @@ class HamiltonianDynamics(Proposal):
         log_prob = None
         for ii in range(L):
             q = q + h * self._momentum_to_velocity(p)
-            if not torch.isfinite(q).all():
+            if not torch.isfinite(q.sum()).item():
                 # Diverged: stop integrating; log_prob = -inf means rejection.
                 return (
                     q,
@@ -210,7 +210,7 @@ class HamiltonianDynamics(Proposal):
                     torch.zeros_like(grad),
                 )
             log_prob, grad = log_prob_and_grad(self.target, q)
-            if not (torch.isfinite(log_prob) and torch.isfinite(grad).all()):
+            if not torch.isfinite(log_prob + grad.sum()).item():
                 return (
                     q,
                     p,

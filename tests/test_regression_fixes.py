@@ -166,3 +166,58 @@ def test_diagnostics_rhat_flags_constant_and_disjoint_stuck_chains():
     g_disjoint = diagnostics.gelman_rubin(stuck_disjoint)
     assert torch.isnan(g_same).all()
     assert torch.isinf(g_disjoint).all()
+
+
+@pytest.mark.parametrize("adapt_mode", ["diag", "full"])
+def test_nuts_adapt_mass_recovers_anisotropic_correlated_gaussian(adapt_mode: str):
+    dim = 6
+    sd = torch.linspace(0.3, 2.5, dim, dtype=torch.float64)
+    idx = torch.arange(dim, dtype=torch.float64)
+    corr = 0.85 ** (idx[:, None] - idx[None, :]).abs()
+    cov = sd[:, None] * corr * sd[None, :]
+    chol = torch.linalg.cholesky(cov, upper=False)
+    prec = torch.cholesky_inverse(chol, upper=False)
+    mean = torch.linspace(-1.0, 1.0, dim, dtype=torch.float64)
+
+    def log_prob(x: torch.Tensor) -> torch.Tensor:
+        d = x - mean
+        return -0.5 * (d @ prec @ d)
+
+    sampler = NUTS(
+        log_prob,
+        x0=torch.zeros(dim, dtype=torch.float64),
+        step_size=0.2,
+        warmup=200,
+        max_depth=8,
+        adapt_mass=adapt_mode,
+        generator=_gen(42),
+    )
+    samples, _ = sampler(800, burn_in=200, show_progress=False)
+    assert sampler.dynamics.mass is not None
+    step_after_warmup = sampler.step_size
+    mass_after_warmup = sampler.dynamics.mass.clone()
+
+    # Step size and mass remain strictly frozen after warmup completes.
+    sampler(20, show_progress=False)
+    assert sampler.step_size == pytest.approx(step_after_warmup)
+    assert torch.equal(sampler.dynamics.mass, mass_after_warmup)
+
+    ess = diagnostics.effective_sample_size(samples)
+    assert float(ess.min().item()) > 80.0
+    assert torch.allclose(samples.mean(dim=0), mean, atol=0.35)
+
+
+def test_nuts_adapt_mass_state_dict_resumable():
+    def target(x: torch.Tensor) -> torch.Tensor:
+        return -0.5 * (x[0] ** 2 / 4.0 + x[1] ** 2 / 0.25)
+
+    a = NUTS(target, torch.zeros(2), warmup=120, adapt_mass="full", generator=_gen(0))
+    a(50, show_progress=False)
+    state = a.state_dict()
+    expected, _ = a(100, show_progress=False)
+
+    b = NUTS(target, torch.zeros(2), warmup=120, adapt_mass="full", generator=_gen(99))
+    b.load_state_dict(state)
+    got, _ = b(100, show_progress=False)
+    assert torch.allclose(expected, got)
+

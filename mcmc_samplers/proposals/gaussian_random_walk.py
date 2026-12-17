@@ -118,7 +118,11 @@ class GaussianRandomWalk(Proposal):
         single :class:`Sample` if ``N == 1`` and a list otherwise.
         """
         center = y[0].point
-        sqrt_cov = self.sqrt_cov.to(device=center.device, dtype=center.dtype)
+        sqrt_cov = (
+            self.sqrt_cov
+            if (self.sqrt_cov.device == center.device and self.sqrt_cov.dtype == center.dtype)
+            else self.sqrt_cov.to(device=center.device, dtype=center.dtype)
+        )
         eps = torch.randn(
             N, *center.shape, generator=generator, device=center.device, dtype=center.dtype
         )
@@ -131,7 +135,11 @@ class GaussianRandomWalk(Proposal):
         """Un-normalized log-density of moving from ``y[0]`` to ``y[-1]``
         (one value per chain when batched)."""
         delta = (y[-1].point - y[0].point).unsqueeze(-1)
-        sqrt_cov = self.sqrt_cov.to(device=delta.device, dtype=delta.dtype)
+        sqrt_cov = (
+            self.sqrt_cov
+            if (self.sqrt_cov.device == delta.device and self.sqrt_cov.dtype == delta.dtype)
+            else self.sqrt_cov.to(device=delta.device, dtype=delta.dtype)
+        )
         z = torch.linalg.solve_triangular(sqrt_cov, delta, upper=False)
         return -0.5 * z.pow(2).sum(dim=(-2, -1))
 
@@ -268,22 +276,31 @@ class AdaptiveCovariance(GaussianRandomWalk):
         ``sqrt_cov`` each time another ``adapt_interval`` samples past ``n0``
         have been seen.
         """
-        x = x.detach().reshape(-1, self.dim)
-        m = x.shape[0]
         n_old = self._iteration
-        n = n_old + m
-        self._iteration = n
-        # Merge the batch's statistics into the running ones (Chan et al. 1979).
-        # For one sample this is the symmetric Welford update
-        # M2 += ((n-1)/n) * outer(delta, delta): exactly symmetric, one outer.
-        batch_mean = x.mean(dim=0)
-        delta = batch_mean - self._mean
-        self._mean = self._mean + delta * m / n
-        if m > 1:
-            centered = x - batch_mean
-            self._M2 = self._M2 + centered.T @ centered
-        if n_old > 0:
-            self._M2 = self._M2 + (n_old * m / n) * torch.outer(delta, delta)
+        if x.ndim == 1 or (x.ndim == 2 and x.shape[0] == 1):
+            x_vec = x.detach().reshape(-1)
+            n = n_old + 1
+            self._iteration = n
+            delta = x_vec - self._mean
+            self._mean.add_(delta, alpha=1.0 / n)
+            if n_old > 0:
+                self._M2.add_(torch.outer(delta, delta), alpha=n_old / n)
+        else:
+            x = x.detach().reshape(-1, self.dim)
+            m = x.shape[0]
+            n = n_old + m
+            self._iteration = n
+            # Merge the batch's statistics into the running ones (Chan et al. 1979).
+            # For one sample this is the symmetric Welford update
+            # M2 += ((n-1)/n) * outer(delta, delta): exactly symmetric, one outer.
+            batch_mean = x.mean(dim=0)
+            delta = batch_mean - self._mean
+            self._mean.add_(delta, alpha=m / n)
+            if m > 1:
+                centered = x - batch_mean
+                self._M2.add_(centered.T @ centered)
+            if n_old > 0:
+                self._M2.add_(torch.outer(delta, delta), alpha=(n_old * m) / n)
 
         k = self.adapt_interval
         if n > self.n0 and (n - self.n0) // k > (max(n_old, self.n0) - self.n0) // k:

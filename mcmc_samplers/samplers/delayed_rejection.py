@@ -11,6 +11,7 @@ Computing 16: 339-354.
 
 from __future__ import annotations
 
+import math
 from abc import ABC
 from collections.abc import Callable
 from typing import Sequence, Union
@@ -26,6 +27,8 @@ from ..proposals.proposal import Proposal
 from ..samples.sample import Sample
 from .sampler import Sampler
 
+_LOG_HALF = -math.log(2.0)
+
 
 def _log1m_exp(log_x: torch.Tensor) -> torch.Tensor:
     """Numerically stable ``log(1 - exp(log_x))`` for ``log_x <= 0``.
@@ -34,9 +37,8 @@ def _log1m_exp(log_x: torch.Tensor) -> torch.Tensor:
     larger ``|log_x|``, in line with the Wolfram / R-stats recommendation.
     Returns ``-inf`` when ``log_x == 0``.
     """
-    log_half = torch.log(torch.tensor(0.5, dtype=log_x.dtype, device=log_x.device))
     return torch.where(
-        log_x > log_half,
+        log_x > _LOG_HALF,
         torch.log(-torch.expm1(log_x)),
         torch.log1p(-torch.exp(log_x)),
     )
