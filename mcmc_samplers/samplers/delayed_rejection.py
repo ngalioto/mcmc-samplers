@@ -25,6 +25,7 @@ from ..proposals.gaussian_random_walk import (
 )
 from ..proposals.proposal import Proposal
 from ..samples.sample import Sample
+from .._device import move_tensor, parse_to_args
 from .sampler import Sampler
 
 _LOG_HALF = -math.log(2.0)
@@ -100,6 +101,8 @@ class DelayedRejection(Sampler, ABC):
     ):
         if num_stages is None:
             num_stages = len(proposals)
+        if num_stages < 1:
+            raise ValueError(f"num_stages must be >= 1, got {num_stages}")
         if num_stages != len(proposals):
             raise ValueError(
                 "num_stages must equal len(proposals) for delayed rejection "
@@ -128,11 +131,11 @@ class DelayedRejection(Sampler, ABC):
         self._fwd_log_denom: torch.Tensor | None = None
         self._fwd_log_alpha: torch.Tensor | None = None
 
-    def _sample(self) -> int:
+    def _sample(self) -> int | torch.Tensor:
         # Reset forward-direction memoization. ``_fwd_log_denom`` is
         # initialised to ``log pi(x_0)`` (the empty-path denominator);
         # ``_fwd_log_alpha`` is ``None`` until stage 1 finishes.
-        self._fwd_log_denom = self._x.log_prob.clone()
+        self._fwd_log_denom = self._x.log_prob
         self._fwd_log_alpha = None
         return super()._sample()
 
@@ -176,7 +179,7 @@ class DelayedRejection(Sampler, ABC):
         # proposal is symmetric because that q was suppressed at the previous
         # stage; the proposal's q now appears as an *intermediate* term and no
         # longer cancels).
-        log_denom = prev_log_denom.clone()
+        log_denom = prev_log_denom
         if stage > 1:
             log_denom = log_denom + _log1m_exp(prev_log_alpha)
             if self.proposals[stage - 2].is_symmetric:
@@ -189,7 +192,7 @@ class DelayedRejection(Sampler, ABC):
         # the running (log_denom_rev, log_alpha_rev) through the loop. Each
         # sub-stage's alpha is one recursive call into ``_stage_log_alpha`` --
         # so the recursion is linear in ``stage``, not exponential.
-        rev_log_denom = y[stage].log_prob.clone()
+        rev_log_denom = y[stage].log_prob
         rev_log_alpha: torch.Tensor | None = None
         for k in range(1, stage):
             sub_rev = y[stage : stage - k - 1 : -1]
@@ -217,6 +220,38 @@ class DelayedRejection(Sampler, ABC):
         log_alpha = torch.where(torch.isnan(log_alpha), -float("inf"), log_alpha)
         log_alpha = log_alpha.clamp(max=0.0)
         return log_alpha, log_denom
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> DelayedRejection:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        super().to(device=target_device, dtype=target_dtype)
+        self._fwd_log_denom = move_tensor(
+            self._fwd_log_denom, target_device, target_dtype
+        )
+        self._fwd_log_alpha = move_tensor(
+            self._fwd_log_alpha, target_device, target_dtype
+        )
+        return self
+
+
+def _align_matrix(
+    matrix: torch.Tensor | None, x0: Union[Sample, torch.Tensor]
+) -> torch.Tensor | None:
+    if matrix is None:
+        return None
+    point = x0.point if isinstance(x0, Sample) else x0
+    return move_tensor(matrix, point.device, point.dtype)
+
+
+def _check_proposal_dim(proposal_dim: int, x_dim: int, name: str) -> None:
+    if proposal_dim != x_dim:
+        raise ValueError(
+            f"{name} dimension ({proposal_dim}) does not match x0 dimension ({x_dim})."
+        )
 
 
 class MetropolisHastings(DelayedRejection):
@@ -246,16 +281,21 @@ class MetropolisHastings(DelayedRejection):
         reeval: int = 200,
         batched: bool = False,
     ):
+        proposal = GaussianRandomWalk(
+            sqrt_cov=_align_matrix(sqrt_cov, x0),
+            cov=_align_matrix(cov, x0),
+        )
         super().__init__(
             target=target,
             x0=x0,
-            proposals=[GaussianRandomWalk(sqrt_cov=sqrt_cov, cov=cov)],
+            proposals=[proposal],
             num_stages=1,
             generator=generator,
             noisy=noisy,
             reeval=reeval,
             batched=batched,
         )
+        _check_proposal_dim(proposal.dim, self.dim, "proposal covariance")
 
 
 class AdaptiveMetropolis(DelayedRejection):
@@ -288,27 +328,27 @@ class AdaptiveMetropolis(DelayedRejection):
         reeval: int = 200,
         batched: bool = False,
     ):
+        proposal = AdaptiveCovariance(
+            cov=_align_matrix(cov, x0),
+            sd=sd,
+            n0=n0,
+            eps=eps,
+            cache_identity=cache_identity,
+            adapt_interval=adapt_interval,
+        )
         super().__init__(
             target=target,
             x0=x0,
-            proposals=[
-                AdaptiveCovariance(
-                    cov=cov,
-                    sd=sd,
-                    n0=n0,
-                    eps=eps,
-                    cache_identity=cache_identity,
-                    adapt_interval=adapt_interval,
-                )
-            ],
+            proposals=[proposal],
             num_stages=1,
             generator=generator,
             noisy=noisy,
             reeval=reeval,
             batched=batched,
         )
+        _check_proposal_dim(proposal.dim, self.dim, "proposal covariance")
 
-    def _sample(self) -> int:
+    def _sample(self) -> int | torch.Tensor:
         self.proposals[0]._adapt(self._x.point)
         return super()._sample()
 
@@ -344,7 +384,7 @@ class DelayedRejectionAdaptiveMetropolis(DelayedRejection):
         batched: bool = False,
     ):
         adaptive = AdaptiveCovariance(
-            cov=cov,
+            cov=_align_matrix(cov, x0),
             sd=sd,
             n0=n0,
             eps=eps,
@@ -362,7 +402,8 @@ class DelayedRejectionAdaptiveMetropolis(DelayedRejection):
             reeval=reeval,
             batched=batched,
         )
+        _check_proposal_dim(adaptive.dim, self.dim, "proposal covariance")
 
-    def _sample(self) -> int:
+    def _sample(self) -> int | torch.Tensor:
         self.proposals[0]._adapt(self._x.point)
         return super()._sample()

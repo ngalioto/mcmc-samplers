@@ -9,12 +9,13 @@ Approximations to Langevin Diffusions."
 from __future__ import annotations
 
 from collections.abc import Callable
-from math import sqrt
+from math import isfinite
 from typing import Sequence
 
 import torch
 
 from ..samples.sample import Sample
+from .._device import move_tensor, parse_to_args
 from ..utils.autograd import log_prob_and_grad
 from .gaussian_random_walk import _cholesky_with_jitter
 from .proposal import Proposal
@@ -48,8 +49,8 @@ class LangevinProposal(Proposal):
         step_size: float = 1e-1,
         preconditioner: torch.Tensor | None = None,
     ):
-        if step_size <= 0:
-            raise ValueError(f"step_size must be positive, got {step_size}")
+        if not isfinite(step_size) or step_size <= 0:
+            raise ValueError(f"step_size must be finite and positive, got {step_size}")
 
         self.target = target
         self.step_size = float(step_size)
@@ -85,10 +86,13 @@ class LangevinProposal(Proposal):
         return torch.get_default_dtype()
 
     def _drift(self, point: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+        half_h2 = 0.5 * self.step_size * self.step_size
         if self._preconditioner is None:
-            return point + 0.5 * (self.step_size ** 2) * grad
-        pre = self._preconditioner.to(device=point.device, dtype=point.dtype)
-        return point + 0.5 * (self.step_size ** 2) * (pre @ grad)
+            return point + half_h2 * grad
+        pre = move_tensor(self._preconditioner, point.device, point.dtype)
+        if grad.ndim == 1:
+            return point + half_h2 * (pre @ grad)
+        return point + half_h2 * (grad @ pre.T)
 
     def _ensure_grad(self, sample: Sample) -> None:
         if sample.grad is None:
@@ -112,9 +116,8 @@ class LangevinProposal(Proposal):
         self._ensure_grad(current)
         mean = self._drift(current.point, current.grad)
 
-        dim = current.point.shape[-1]
         eps = torch.randn(
-            dim,
+            current.point.shape,
             generator=generator,
             device=current.point.device,
             dtype=current.point.dtype,
@@ -122,19 +125,32 @@ class LangevinProposal(Proposal):
         if self._sqrt_preconditioner is None:
             noise = eps
         else:
-            sqrt_pre = self._sqrt_preconditioner.to(
-                device=current.point.device, dtype=current.point.dtype
+            sqrt_pre = move_tensor(
+                self._sqrt_preconditioner, current.point.device, current.point.dtype
             )
-            noise = sqrt_pre @ eps
+            noise = sqrt_pre @ eps if eps.ndim == 1 else eps @ sqrt_pre.T
         new_point = mean + self.step_size * noise
 
         # MALA always needs the gradient at ``new_point`` to evaluate the
         # reverse-direction drift in ``log_prob`` during the MH ratio. Compute
         # it together with the log-density in a single forward+backward pass
-        # and cache both on the returned Sample. This avoids the wasteful
-        # pattern of a forward-only target eval (for ``log_prob``) followed by
-        # a separate forward+backward eval (for ``grad``).
-        new_log_prob, new_grad = log_prob_and_grad(self.target, new_point)
+        # and cache both on the returned Sample. ``log_prob_and_grad`` guards
+        # ValueError on non-finite proposals without adding a GPU sync.
+        if new_point.ndim == 1:
+            new_log_prob, new_grad = log_prob_and_grad(self.target, new_point)
+            return Sample(point=new_point, log_prob=new_log_prob, grad=new_grad)
+
+        finite = torch.isfinite(new_point).all(dim=-1)
+        safe_point = torch.where(
+            finite.unsqueeze(-1), new_point, torch.zeros_like(new_point)
+        )
+        new_log_prob, new_grad = log_prob_and_grad(self.target, safe_point)
+        new_log_prob = torch.where(
+            finite, new_log_prob, torch.full_like(new_log_prob, -float("inf"))
+        )
+        new_grad = torch.where(
+            finite.unsqueeze(-1), new_grad, torch.zeros_like(new_grad)
+        )
         return Sample(point=new_point, log_prob=new_log_prob, grad=new_grad)
 
     def log_prob(self, y: Sequence[Sample]) -> torch.Tensor:
@@ -150,15 +166,33 @@ class LangevinProposal(Proposal):
 
         if self._sqrt_preconditioner is None:
             z = delta / self.step_size
-        else:
-            scaled = delta.unsqueeze(-1) / self.step_size
-            sqrt_pre = self._sqrt_preconditioner.to(
-                device=delta.device, dtype=delta.dtype
+            return -0.5 * (
+                torch.dot(z, z) if z.ndim == 1 else z.pow(2).sum(dim=-1)
             )
-            z = torch.linalg.solve_triangular(
-                sqrt_pre, scaled, upper=False
-            ).squeeze(-1)
+        sqrt_pre = move_tensor(self._sqrt_preconditioner, delta.device, delta.dtype)
+        scaled = delta / self.step_size
+        if scaled.ndim == 2:
+            z = torch.linalg.solve_triangular(sqrt_pre, scaled.T, upper=False)
+            return -0.5 * z.pow(2).sum(dim=0)
+        z = torch.linalg.solve_triangular(
+            sqrt_pre, scaled.unsqueeze(-1), upper=False
+        )
         return -0.5 * z.pow(2).sum()
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> LangevinProposal:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        self._preconditioner = move_tensor(
+            self._preconditioner, target_device, target_dtype
+        )
+        self._sqrt_preconditioner = move_tensor(
+            self._sqrt_preconditioner, target_device, target_dtype
+        )
+        return self
 
     def state_dict(self) -> dict:
         return {

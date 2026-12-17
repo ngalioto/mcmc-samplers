@@ -8,12 +8,13 @@ Cotter, S.L., Roberts, G.O., Stuart, A.M., and White, D. (2013).
 
 from __future__ import annotations
 
-from math import sqrt
+from math import isfinite, sqrt
 from typing import Sequence
 
 import torch
 
 from ..samples.sample import Sample
+from .._device import move_tensor, parse_to_args
 from .gaussian_random_walk import _cholesky_with_jitter
 from .proposal import Proposal
 
@@ -60,7 +61,7 @@ class PreconditionedCrankNicolson(Proposal):
             raise ValueError(
                 "Pass exactly one of prior_sqrt_cov / prior_cov, not both."
             )
-        if not (0 < beta <= 1):
+        if not isfinite(beta) or not (0 < beta <= 1):
             raise ValueError(f"beta must lie in (0, 1], got {beta}")
 
         if prior_sqrt_cov is not None:
@@ -73,6 +74,11 @@ class PreconditionedCrankNicolson(Proposal):
                 )
             self.prior_sqrt_cov = prior_sqrt_cov.clone()
         else:
+            if prior_cov.ndim != 2 or prior_cov.shape[0] != prior_cov.shape[1]:
+                raise ValueError(
+                    "prior_cov must be a square 2-D tensor; got "
+                    f"{tuple(prior_cov.shape)}"
+                )
             self.prior_sqrt_cov = _cholesky_with_jitter(prior_cov)
 
         self.dim = int(self.prior_sqrt_cov.shape[0])
@@ -97,11 +103,14 @@ class PreconditionedCrankNicolson(Proposal):
         generator: torch.Generator | None = None,
     ) -> Sample | list:
         center = y[0].point
+        prior_sqrt_cov = move_tensor(
+            self.prior_sqrt_cov, center.device, center.dtype
+        )
         rho = sqrt(1.0 - self.beta ** 2)
         eps = torch.randn(
-            N, self.dim, generator=generator, device=self.device, dtype=self.dtype
+            N, *center.shape, generator=generator, device=center.device, dtype=center.dtype
         )
-        noise = eps @ self.prior_sqrt_cov.T
+        noise = eps @ prior_sqrt_cov.T
         sample_points = rho * center + self.beta * noise
         if N == 1:
             return Sample(sample_points.squeeze(0))
@@ -109,9 +118,29 @@ class PreconditionedCrankNicolson(Proposal):
 
     def log_prob(self, y: Sequence[Sample]) -> torch.Tensor:
         rho = sqrt(1.0 - self.beta ** 2)
-        delta = (y[-1].point - rho * y[0].point).unsqueeze(-1) / self.beta
-        z = torch.linalg.solve_triangular(self.prior_sqrt_cov, delta, upper=False)
+        delta = (y[-1].point - rho * y[0].point) / self.beta
+        prior_sqrt_cov = move_tensor(
+            self.prior_sqrt_cov, delta.device, delta.dtype
+        )
+        if delta.ndim == 2:
+            z = torch.linalg.solve_triangular(prior_sqrt_cov, delta.T, upper=False)
+            return -0.5 * z.pow(2).sum(dim=0)
+        z = torch.linalg.solve_triangular(
+            prior_sqrt_cov, delta.unsqueeze(-1), upper=False
+        )
         return -0.5 * z.pow(2).sum()
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> PreconditionedCrankNicolson:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        self.prior_sqrt_cov = move_tensor(
+            self.prior_sqrt_cov, target_device, target_dtype
+        )
+        return self
 
     def state_dict(self) -> dict:
         return {

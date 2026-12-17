@@ -9,6 +9,7 @@ import torch
 
 from ..proposals.pcn import PreconditionedCrankNicolson
 from ..samples.sample import Sample
+from .._device import move_tensor
 from .sampler import Sampler
 
 
@@ -44,26 +45,34 @@ class PreconditionedCrankNicolsonSampler(Sampler):
         generator: torch.Generator | None = None,
         noisy: bool = False,
         reeval: int = 200,
+        batched: bool = False,
     ):
+        x0_point = x0.point if isinstance(x0, Sample) else x0
+        proposal = PreconditionedCrankNicolson(
+            prior_cov=move_tensor(prior_cov, x0_point.device, x0_point.dtype),
+            prior_sqrt_cov=move_tensor(prior_sqrt_cov, x0_point.device, x0_point.dtype),
+            beta=beta,
+        )
         super().__init__(
             target=likelihood,
             x0=x0,
-            proposals=[
-                PreconditionedCrankNicolson(
-                    prior_cov=prior_cov, prior_sqrt_cov=prior_sqrt_cov, beta=beta
-                )
-            ],
+            proposals=[proposal],
             acceptance_kernels=[self._log_alpha],
             generator=generator,
             noisy=noisy,
             reeval=reeval,
+            batched=batched,
         )
+        if proposal.dim != self.dim:
+            raise ValueError(
+                f"prior covariance dimension ({proposal.dim}) does not match "
+                f"x0 dimension ({self.dim})."
+            )
 
     def _log_alpha(self, y: Sequence[Sample]) -> torch.Tensor:
         """Log-acceptance ``min(0, log L(y) - log L(x))``."""
         if y[-1].log_prob is None:
             y[-1].log_prob = self._eval_target(y[-1].point)
         log_alpha = y[-1].log_prob - y[0].log_prob
-        if torch.isnan(log_alpha):
-            return torch.full_like(log_alpha, -float("inf"))
-        return torch.clamp(log_alpha, max=0.0)
+        log_alpha = torch.where(torch.isnan(log_alpha), -float("inf"), log_alpha)
+        return log_alpha.clamp(max=0.0)

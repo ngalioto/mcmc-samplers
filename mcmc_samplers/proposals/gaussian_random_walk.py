@@ -7,12 +7,13 @@ delayed-rejection algorithm.
 
 from __future__ import annotations
 
-from math import sqrt
+from math import isfinite, sqrt
 from typing import Sequence, Union
 
 import torch
 
 from ..samples.sample import Sample
+from .._device import move_tensor, parse_to_args
 from .proposal import Proposal
 
 
@@ -23,7 +24,9 @@ def _cholesky_with_jitter(
 ) -> torch.Tensor:
     """Cholesky factorize ``matrix``, adding increasing diagonal jitter on failure.
 
-    Tries ``matrix``, ``matrix + 1e-8 I``, ``matrix + 1e-7 I``, ..., up to
+    Tries ``matrix``, then escalating diagonal jitter starting from ``eps``
+    (floored at the dtype's machine epsilon times the diagonal scale so that
+    float32 / large-scale matrices do not stall on no-op additions) for up to
     ``max_tries`` orders of magnitude before giving up. Always uses the
     lower-triangular factor.
 
@@ -35,24 +38,43 @@ def _cholesky_with_jitter(
     Raises
     ------
     torch.linalg.LinAlgError
-        If even the maximally-jittered matrix is not positive-definite.
+        If the matrix contains non-finite values or even the maximally-jittered
+        matrix is not positive-definite.
     """
     try:
-        return torch.linalg.cholesky(matrix, upper=False)
+        chol = torch.linalg.cholesky(matrix, upper=False)
     except RuntimeError:
-        pass
+        chol = None
+    if chol is not None:
+        if torch.isfinite(chol).all():
+            return chol
+        raise torch.linalg.LinAlgError(
+            "Cholesky decomposition failed: matrix contains NaN or Inf."
+        )
 
-    dim = matrix.shape[-1]
-    identity = torch.eye(dim, device=matrix.device, dtype=matrix.dtype)
+    if not torch.isfinite(matrix).all():
+        raise torch.linalg.LinAlgError(
+            "Cholesky decomposition failed: matrix contains NaN or Inf."
+        )
+
+    finfo_eps = float(torch.finfo(matrix.dtype).eps)
+    diag = matrix.diagonal(dim1=-2, dim2=-1)
+    diag_scale = float(diag.abs().max().item()) if diag.numel() > 0 else 1.0
+    min_jitter = finfo_eps * max(1.0, diag_scale)
+    base_eps = float(eps) if (isfinite(eps) and eps > 0.0) else max(1e-8, min_jitter)
+    base_eps = max(base_eps, min_jitter)
+
     for ii in range(max_tries):
-        jitter = eps * (10 ** ii)
+        jitter = base_eps * (10 ** ii)
+        jittered = matrix.clone()
+        jittered.diagonal(dim1=-2, dim2=-1).add_(jitter)
         try:
-            return torch.linalg.cholesky(matrix + jitter * identity, upper=False)
+            return torch.linalg.cholesky(jittered, upper=False)
         except RuntimeError:
             continue
     raise torch.linalg.LinAlgError(
         "Cholesky decomposition failed even after jittering up to "
-        f"{eps * 10 ** (max_tries - 1):.2e} on the diagonal."
+        f"{base_eps * 10 ** (max_tries - 1):.2e} on the diagonal."
     )
 
 
@@ -118,11 +140,9 @@ class GaussianRandomWalk(Proposal):
         single :class:`Sample` if ``N == 1`` and a list otherwise.
         """
         center = y[0].point
-        sqrt_cov = (
-            self.sqrt_cov
-            if (self.sqrt_cov.device == center.device and self.sqrt_cov.dtype == center.dtype)
-            else self.sqrt_cov.to(device=center.device, dtype=center.dtype)
-        )
+        sqrt_cov = self.sqrt_cov
+        if sqrt_cov.device != center.device or sqrt_cov.dtype != center.dtype:
+            sqrt_cov = sqrt_cov.to(device=center.device, dtype=center.dtype)
         eps = torch.randn(
             N, *center.shape, generator=generator, device=center.device, dtype=center.dtype
         )
@@ -134,14 +154,27 @@ class GaussianRandomWalk(Proposal):
     def log_prob(self, y: Sequence[Sample]) -> torch.Tensor:
         """Un-normalized log-density of moving from ``y[0]`` to ``y[-1]``
         (one value per chain when batched)."""
-        delta = (y[-1].point - y[0].point).unsqueeze(-1)
-        sqrt_cov = (
-            self.sqrt_cov
-            if (self.sqrt_cov.device == delta.device and self.sqrt_cov.dtype == delta.dtype)
-            else self.sqrt_cov.to(device=delta.device, dtype=delta.dtype)
-        )
-        z = torch.linalg.solve_triangular(sqrt_cov, delta, upper=False)
-        return -0.5 * z.pow(2).sum(dim=(-2, -1))
+        delta = y[-1].point - y[0].point
+        sqrt_cov = self.sqrt_cov
+        if sqrt_cov.device != delta.device or sqrt_cov.dtype != delta.dtype:
+            sqrt_cov = sqrt_cov.to(device=delta.device, dtype=delta.dtype)
+        if delta.ndim == 2:
+            # Solve (dim, dim) \ (dim, num_chains) in a single BLAS-3 TRSM
+            # rather than broadcasting sqrt_cov to (num_chains, dim, dim).
+            z = torch.linalg.solve_triangular(sqrt_cov, delta.T, upper=False)
+            return -0.5 * z.pow(2).sum(dim=0)
+        z = torch.linalg.solve_triangular(sqrt_cov, delta.unsqueeze(-1), upper=False)
+        return -0.5 * z.pow(2).sum()
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> GaussianRandomWalk:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        self.sqrt_cov = move_tensor(self.sqrt_cov, target_device, target_dtype)
+        return self
 
     def state_dict(self) -> dict:
         return {"sqrt_cov": self.sqrt_cov.detach().clone()}
@@ -221,7 +254,14 @@ class AdaptiveCovariance(GaussianRandomWalk):
             raise ValueError(
                 f"adapt_interval must be >= 1, got {adapt_interval}"
             )
-        self.sd = (2.4 ** 2) / self.dim if sd is None else float(sd)
+        if n0 < 0:
+            raise ValueError(f"n0 must be >= 0, got {n0}")
+        if not isfinite(eps) or eps < 0.0:
+            raise ValueError(f"eps must be finite and >= 0, got {eps}")
+        sd_val = (2.4 ** 2) / self.dim if sd is None else float(sd)
+        if not isfinite(sd_val) or sd_val <= 0.0:
+            raise ValueError(f"sd must be finite and positive, got {sd}")
+        self.sd = sd_val
         self.sqrt_cov = self.sqrt_cov * sqrt(self.sd)
         self._cov_0 = cov.clone() * self.sd
         self.n0 = int(n0)
@@ -264,8 +304,10 @@ class AdaptiveCovariance(GaussianRandomWalk):
         afterwards returns the (scaled, jittered) empirical sample covariance.
         """
         if self._iteration > self.n0 and self._iteration > 1:
-            empirical = self._M2 / (self._iteration - 1)
-            return self.sd * (empirical + self.eps * self._eye())
+            cov = self._M2 * (self.sd / (self._iteration - 1))
+            if self.eps > 0.0:
+                cov.diagonal().add_(self.sd * self.eps)
+            return cov
         return self._cov_0
 
     def _adapt(self, x: torch.Tensor) -> None:
@@ -276,9 +318,13 @@ class AdaptiveCovariance(GaussianRandomWalk):
         ``sqrt_cov`` each time another ``adapt_interval`` samples past ``n0``
         have been seen.
         """
+        x = x.detach()
+        if x.device != self.device or x.dtype != self.dtype:
+            x = x.to(device=self.device, dtype=self.dtype)
+
         n_old = self._iteration
         if x.ndim == 1 or (x.ndim == 2 and x.shape[0] == 1):
-            x_vec = x.detach().reshape(-1)
+            x_vec = x.reshape(-1)
             n = n_old + 1
             self._iteration = n
             delta = x_vec - self._mean
@@ -286,7 +332,7 @@ class AdaptiveCovariance(GaussianRandomWalk):
             if n_old > 0:
                 self._M2.add_(torch.outer(delta, delta), alpha=n_old / n)
         else:
-            x = x.detach().reshape(-1, self.dim)
+            x = x.reshape(-1, self.dim)
             m = x.shape[0]
             n = n_old + m
             self._iteration = n
@@ -303,11 +349,29 @@ class AdaptiveCovariance(GaussianRandomWalk):
                 self._M2.add_(torch.outer(delta, delta), alpha=(n_old * m) / n)
 
         k = self.adapt_interval
-        if n > self.n0 and (n - self.n0) // k > (max(n_old, self.n0) - self.n0) // k:
+        if (
+            n > self.n0
+            and n > 1
+            and (n - self.n0) // k > (max(n_old, self.n0) - self.n0) // k
+        ):
             try:
                 self.sqrt_cov = _cholesky_with_jitter(self.cov, eps=self.eps)
             except torch.linalg.LinAlgError:
                 pass
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> AdaptiveCovariance:
+        target_device, target_dtype = parse_to_args(*args, device=device, dtype=dtype)
+        super().to(device=target_device, dtype=target_dtype)
+        self._cov_0 = move_tensor(self._cov_0, target_device, target_dtype)
+        self._mean = move_tensor(self._mean, target_device, target_dtype)
+        self._M2 = move_tensor(self._M2, target_device, target_dtype)
+        self._identity = move_tensor(self._identity, target_device, target_dtype)
+        return self
 
     def propose(
         self,
@@ -367,8 +431,8 @@ class ScaledCovariance(GaussianRandomWalk):
     """
 
     def __init__(self, covariance: GaussianRandomWalk, gamma: float = 1e-2):
-        if gamma <= 0:
-            raise ValueError(f"gamma must be positive, got {gamma}")
+        if not isfinite(gamma) or gamma <= 0:
+            raise ValueError(f"gamma must be finite and positive, got {gamma}")
         self.covariance = covariance
         self.gamma = float(gamma)
         self.sqrt_gamma = sqrt(self.gamma)
@@ -393,9 +457,52 @@ class ScaledCovariance(GaussianRandomWalk):
     def dtype(self) -> torch.dtype:
         return self.covariance.dtype
 
+    def propose(
+        self,
+        y: Sequence[Sample],
+        N: int = 1,
+        generator: torch.Generator | None = None,
+    ) -> Union[Sample, list]:
+        """Draw ``N`` proposals without materializing a scaled ``dim x dim`` matrix."""
+        center = y[0].point
+        base = self.covariance.sqrt_cov
+        if base.device != center.device or base.dtype != center.dtype:
+            base = base.to(device=center.device, dtype=center.dtype)
+        eps = torch.randn(
+            N, *center.shape, generator=generator, device=center.device, dtype=center.dtype
+        )
+        sample_points = (eps @ base.T) * self.sqrt_gamma + center
+        if N == 1:
+            return Sample(sample_points.squeeze(0))
+        return [Sample(sample_points[ii]) for ii in range(N)]
+
+    def log_prob(self, y: Sequence[Sample]) -> torch.Tensor:
+        """Evaluate scaled Gaussian log-density using the underlying Cholesky factor."""
+        delta = (y[-1].point - y[0].point) / self.sqrt_gamma
+        base = self.covariance.sqrt_cov
+        if base.device != delta.device or base.dtype != delta.dtype:
+            base = base.to(device=delta.device, dtype=delta.dtype)
+        if delta.ndim == 2:
+            z = torch.linalg.solve_triangular(base, delta.T, upper=False)
+            return -0.5 * z.pow(2).sum(dim=0)
+        z = torch.linalg.solve_triangular(base, delta.unsqueeze(-1), upper=False)
+        return -0.5 * z.pow(2).sum()
+
+    def to(
+        self,
+        *args,
+        device: torch.device | str | int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> ScaledCovariance:
+        self.covariance.to(*args, device=device, dtype=dtype)
+        return self
+
     def state_dict(self) -> dict:
         return {"gamma": self.gamma}
 
     def load_state_dict(self, state: dict) -> None:
-        self.gamma = float(state["gamma"])
+        gamma = float(state["gamma"])
+        if not isfinite(gamma) or gamma <= 0:
+            raise ValueError(f"gamma must be finite and positive, got {gamma}")
+        self.gamma = gamma
         self.sqrt_gamma = sqrt(self.gamma)
